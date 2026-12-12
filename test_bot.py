@@ -5,6 +5,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from pinecone import DenseVectorField
 from telebot import types
 
 from bot import create_bot
@@ -55,6 +56,45 @@ class MemoryTest(unittest.TestCase):
                 stored = self.index.upsert.call_args.kwargs["vectors"][0]
                 self.assertEqual(stored["metadata"], {"text": text})
                 self.assertEqual(stored["id"] == "old", action == "updated")
+
+    def test_document_index_with_proxy_vectors(self):
+        settings = {"PINECONE_API_KEY": "test-key", "PINECONE_INDEX_NAME": "test"}
+        with patch.dict(os.environ, settings), patch("pinecone_manager.Pinecone") as sdk:
+            pc = sdk.return_value
+            pc.index.return_value = self.index
+            schema = pc.indexes.describe.return_value.schema
+            schema.fields = {"embedding": DenseVectorField(dimension=DIMENSION, metric="cosine")}
+            memory = PineconeManager.connect(self.client)
+
+        docs = self.index.documents
+        docs.search.return_value.matches = []
+        first = memory.remember("telegram-42", "Хочу на Марс", first_name="Иван")
+        entry = docs.upsert.call_args.kwargs["documents"][0]
+        self.assertEqual(set(entry), {"_id", "embedding", "text", "first_name"})
+        self.assertEqual(entry["first_name"], "Иван")
+        self.assertEqual(len(entry["embedding"]), DIMENSION)
+        query = docs.search.call_args.kwargs["score_by"][0]
+        self.assertEqual(query, {"type": "dense_vector", "field": "embedding", "values": entry["embedding"]})
+
+        match = Mock(id=first.record_id, score=0.75)
+        match.get.return_value = entry["text"]
+        docs.search.return_value.matches = [match]
+        second = memory.remember("telegram-42", "Я полечу на Марс")
+        self.assertEqual(second.action, "updated")
+        self.assertEqual(docs.upsert.call_args.kwargs["documents"][0]["_id"], first.record_id)
+        match.get.return_value = "Я полечу на Марс"
+        third = memory.remember("telegram-42", "Я полечу на Марс")
+        self.assertEqual(third.action, "skipped")
+        self.assertEqual(docs.upsert.call_count, 2)
+
+    def test_rejects_integrated_embedding(self):
+        settings = {"PINECONE_API_KEY": "test-key", "PINECONE_INDEX_NAME": "test"}
+        with patch.dict(os.environ, settings), patch("pinecone_manager.Pinecone") as sdk:
+            pc = sdk.return_value
+            pc.indexes.describe.return_value.schema.fields = {"body": Mock(embed=Mock())}
+            with self.assertRaisesRegex(ValueError, "dense_vector"):
+                PineconeManager.connect(self.client)
+            pc.index.assert_not_called()
 
     def test_private_messages_without_names(self):
         bot = create_bot("123:test", self.memory, "gpt-4o-mini")

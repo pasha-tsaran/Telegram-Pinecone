@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from dotenv import load_dotenv
 from openai import OpenAI, OpenAIError
-from pinecone import Pinecone
+from pinecone import DenseVectorField, Pinecone
 from pinecone.errors import NotFoundError, PineconeError
 
 load_dotenv(Path(__file__).with_name(".env"))
@@ -43,6 +43,13 @@ class MemoryResult:
     context: list[str]
 
 
+@dataclass(frozen=True)
+class Match:
+    id: str
+    score: float
+    text: str | None
+
+
 class PineconeManager:
     def __init__(
         self,
@@ -50,6 +57,8 @@ class PineconeManager:
         client: OpenAI,
         model_prefix: str = "",
         threshold: float = SIMILARITY_THRESHOLD,
+        *,
+        vector_field: str | None = None,
     ):
         if not 0 < threshold <= 1:
             raise ValueError("Порог сходства должен быть больше 0 и не выше 1.")
@@ -57,6 +66,7 @@ class PineconeManager:
         self.client = client
         self.model = model_prefix + "text-embedding-3-small"
         self.threshold = threshold
+        self.vector_field = vector_field
 
     @classmethod
     def connect(cls, client: OpenAI, model_prefix: str = "") -> "PineconeManager":
@@ -66,14 +76,49 @@ class PineconeManager:
         description = pc.indexes.describe(name)
         if not description.status.ready or not description.host:
             raise RuntimeError("Индекс Pinecone ещё не готов.")
-        if description.metric != "cosine" or description.dimension != DIMENSION:
+        # Индекс со встроенной моделью тоже может показывать 1536 и cosine,
+        # но в него нельзя передать готовые векторы от ProxyAPI.
+        fields = description.schema.fields
+        dense = [name for name, field in fields.items() if isinstance(field, DenseVectorField)]
+        if len(dense) != 1 or any(getattr(field, "embed", None) for field in fields.values()):
+            raise ValueError("Для векторов ProxyAPI нужен один dense_vector без встроенной модели Pinecone.")
+        field_name = dense[0]
+        field = fields[field_name]
+        if field.metric != "cosine" or field.dimension != DIMENSION:
             raise ValueError(
                 f"Нужен векторный индекс Pinecone с метрикой cosine и размерностью {DIMENSION}."
             )
         index = pc.index(host=description.host)
         index.describe_index_stats()
         logger.info("Подключение к Pinecone установлено, индекс %s", name)
-        return cls(index, client, model_prefix)
+        # В старых индексах вектор хранится в служебном поле _dense.
+        return cls(index, client, model_prefix, vector_field=None if field_name == "_dense" else field_name)
+
+    def search(self, namespace: str, vector: list[float], top_k: int = 5) -> list[Match]:
+        if self.vector_field:
+            response = self.index.documents.search(
+                namespace=namespace,
+                score_by=[{"type": "dense_vector", "field": self.vector_field, "values": vector}],
+                top_k=top_k,
+                include_fields=["text"],
+            )
+            return [Match(doc.id, doc.score, doc.get("text")) for doc in response.matches]
+        response = self.index.query(
+            namespace=namespace, vector=vector, top_k=top_k, include_metadata=True
+        )
+        return [Match(row.id, row.score, (row.metadata or {}).get("text")) for row in response.matches]
+
+    def _upsert(self, namespace: str, record_id: str, vector: list[float], metadata: dict) -> None:
+        if self.vector_field:
+            self.index.documents.upsert(
+                namespace=namespace,
+                documents=[{"_id": record_id, self.vector_field: vector, **metadata}],
+            )
+        else:
+            self.index.upsert(
+                namespace=namespace,
+                vectors=[{"id": record_id, "values": vector, "metadata": metadata}],
+            )
 
     def create_embedding(self, text: str) -> list[float]:
         response = self.client.embeddings.create(
@@ -96,23 +141,20 @@ class PineconeManager:
         if not namespace.strip() or not text.strip():
             raise ValueError("Для записи необходимы пространство имён и текст.")
         vector = self.create_embedding(text)
-        matches = self.index.query(
-            namespace=namespace, vector=vector, top_k=5, include_metadata=True
-        ).matches
+        matches = self.search(namespace, vector)
         nearest = matches[0] if matches else None
         score = nearest.score if nearest else None
         action = "inserted"
         record_id = uuid4().hex
         if nearest and score >= self.threshold:
             record_id = nearest.id
-            previous = (nearest.metadata or {}).get("text")
-            action = "skipped" if previous == text else "updated"
+            action = "skipped" if nearest.text == text else "updated"
 
         # Устаревший вариант обновлённой записи не нужен в контексте ответа.
         context = [
-            match.metadata["text"]
+            match.text
             for match in matches
-            if match.id != record_id and match.metadata and match.metadata.get("text")
+            if match.id != record_id and match.text
         ]
         if action != "skipped":
             metadata = {"text": text}
@@ -120,10 +162,7 @@ class PineconeManager:
                 metadata["first_name"] = first_name
             if last_name:
                 metadata["last_name"] = last_name
-            self.index.upsert(
-                namespace=namespace,
-                vectors=[{"id": record_id, "values": vector, "metadata": metadata}],
-            )
+            self._upsert(namespace, record_id, vector, metadata)
         logger.info(
             "action: %s | cosine: %s | threshold: %.2f",
             action,
@@ -138,12 +177,10 @@ def wait_for_record(manager: PineconeManager, namespace: str, record_id: str, te
     vector = manager.create_embedding(text)
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
-        response = manager.index.query(
-            namespace=namespace, vector=vector, top_k=1, include_metadata=True
-        )
-        if response.matches:
-            match = response.matches[0]
-            if match.id == record_id and (match.metadata or {}).get("text") == text:
+        matches = manager.search(namespace, vector, top_k=1)
+        if matches:
+            match = matches[0]
+            if match.id == record_id and match.text == text:
                 return
         time.sleep(0.5)
     raise TimeoutError("Запись не появилась в поиске за 30 секунд.")
