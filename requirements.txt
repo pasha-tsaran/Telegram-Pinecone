@@ -1,0 +1,4 @@
+openai==3.68.0
+pinecone==11.0.0
+pyTelegramBotAPI==4.38.0
+python-dotenv==1.2.4
