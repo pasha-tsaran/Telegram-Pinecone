@@ -32,8 +32,8 @@ if (!(Test-Path .env)) { Copy-Item .env.example .env }
 | --- | --- |
 | `PINECONE_API_KEY` | Ключ проекта Pinecone |
 | `PINECONE_INDEX_NAME` | Имя созданного индекса |
-| `OPENAI_BASE_URL` | Можно оставить пустым. По умолчанию используется `https://api.proxyapi.ru/v1` |
-| `OPENAI_API_KEY` | Ключ ProxyAPI |
+| `PROXYAPI_BASE_URL` | Можно оставить пустым. По умолчанию используется `https://api.proxyapi.ru/v1` |
+| `PROXYAPI_API_KEY` | Ключ из личного кабинета ProxyAPI |
 | `TELEGRAM_BOT_TOKEN` | Токен бота от [@BotFather](https://t.me/BotFather) |
 
 Адрес из урока `https://api.proxyapi.ru/openai/v1` можно задать вручную. [Переход на единый адрес ProxyAPI](https://proxyapi.ru/docs/migration)

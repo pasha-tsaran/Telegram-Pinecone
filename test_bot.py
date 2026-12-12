@@ -1,5 +1,6 @@
 """Проверки обработчика и порога без запросов к внешним сервисам."""
 
+import os
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -7,7 +8,22 @@ from unittest.mock import Mock, patch
 from telebot import types
 
 from bot import create_bot
-from pinecone_manager import DIMENSION, SIMILARITY_THRESHOLD, PineconeManager
+from pinecone_manager import DIMENSION, SIMILARITY_THRESHOLD, PineconeManager, proxy_client
+
+
+class ProxyAPITest(unittest.TestCase):
+    def test_proxy_settings(self):
+        for setting, url, prefix in [
+            ("", "https://api.proxyapi.ru/v1", "openai/"),
+            ("https://api.proxyapi.ru/openai/v1/", "https://api.proxyapi.ru/openai/v1", ""),
+        ]:
+            config = {"PROXYAPI_API_KEY": "test-key", "PROXYAPI_BASE_URL": setting}
+            with self.subTest(setting=setting), patch.dict(os.environ, config, clear=True):
+                with patch("pinecone_manager.OpenAI") as sdk:
+                    _, actual_prefix = proxy_client()
+                    self.assertEqual(sdk.call_args.kwargs["base_url"], url)
+                    self.assertEqual(sdk.call_args.kwargs["api_key"], "test-key")
+                    self.assertEqual(actual_prefix, prefix)
 
 
 class MemoryTest(unittest.TestCase):

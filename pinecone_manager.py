@@ -28,8 +28,8 @@ def required_setting(name: str) -> str:
 
 
 def proxy_client() -> tuple[OpenAI, str]:
-    api_key = required_setting("OPENAI_API_KEY")
-    url = os.getenv("OPENAI_BASE_URL", "").strip().rstrip("/") or PROXYAPI_URL
+    api_key = required_setting("PROXYAPI_API_KEY")
+    url = os.getenv("PROXYAPI_BASE_URL", "").strip().rstrip("/") or PROXYAPI_URL
     prefix = "openai/" if url == PROXYAPI_URL else ""
     client = OpenAI(api_key=api_key, base_url=url, timeout=30, max_retries=2)
     return client, prefix
